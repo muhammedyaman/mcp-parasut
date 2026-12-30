@@ -4,7 +4,8 @@
  * Singleton client for the Paraşüt API.
  * Initialized once at server startup and reused for all tool calls.
  */
-import { ParasutClient, } from '@yigitkonur/parasut-node-sdk';
+import { FileTokenStorage, ParasutClient, } from '@yigitkonur/parasut-node-sdk';
+import { resolveDpopKey } from './dpop.js';
 let client = null;
 /**
  * Initializes the Paraşüt client singleton.
@@ -17,11 +18,18 @@ export function initializeClient(config) {
     const clientOptions = {
         ...(config.companyId !== undefined && { companyId: config.companyId }),
         ...(config.baseUrl !== undefined && { baseUrl: config.baseUrl }),
+        ...(config.tokenUrl !== undefined && { tokenUrl: config.tokenUrl }),
+        ...(config.tokenFile !== undefined && { tokenStorage: new FileTokenStorage(config.tokenFile) }),
     };
-    if (config.clientId && config.clientSecret) {
+    // Public clients sign token requests with a DPoP key (same key as `login`)
+    const dpopKey = resolveDpopKey();
+    if (dpopKey)
+        clientOptions.dpopKey = dpopKey;
+    // clientSecret is optional: public clients (PKCE) do not have one
+    if (config.clientId) {
         clientOptions.credentials = {
             clientId: config.clientId,
-            clientSecret: config.clientSecret,
+            ...(config.clientSecret !== undefined && { clientSecret: config.clientSecret }),
             ...(config.username !== undefined && { username: config.username }),
             ...(config.password !== undefined && { password: config.password }),
             ...(config.refreshToken !== undefined && { refreshToken: config.refreshToken }),

@@ -3,16 +3,28 @@
  *
  * Handles OAuth2 authentication with password grant and token refresh.
  * Supports pluggable token storage for persistence.
+ *
+ * Both confidential clients (with a client secret) and public clients
+ * (no client secret, PKCE-based; e.g. desktop apps registered on the new
+ * Paraşüt developer portal) are supported. When no client secret is
+ * configured, `client_secret` is simply omitted from token requests.
  */
+import { type DpopKey } from './DPoP.js';
 export interface OAuthCredentials {
     clientId: string;
-    clientSecret: string;
+    /**
+     * Client secret. Required for confidential clients and for the password grant.
+     * Omit for public clients (PKCE), which have no secret.
+     */
+    clientSecret?: string | undefined;
     username?: string | undefined;
     password?: string | undefined;
     refreshToken?: string | undefined;
 }
 export interface OAuthOptions {
     tokenUrl?: string | undefined;
+    /** Key for DPoP proofs on token requests (public clients of the new identity server). */
+    dpopKey?: DpopKey | undefined;
     storage?: TokenStorage | undefined;
     accessToken?: string | undefined;
     refreshToken?: string | undefined;
@@ -34,7 +46,27 @@ export interface TokenStorage {
     get(): Promise<OAuthToken | null>;
     set(token: OAuthToken): Promise<void>;
     clear(): Promise<void>;
+    /**
+     * Optional: runs `fn` under a lock shared by every process using the storage,
+     * so that a rotating refresh token is never used twice.
+     */
+    withLock?<T>(fn: () => Promise<T>): Promise<T>;
 }
+/**
+ * Well-known token/authorize endpoints of the new Paraşüt identity server
+ * (Keycloak-based). Used by clients registered on the new developer portal.
+ */
+export declare const PARASUT_ID_TOKEN_URL = "https://id.parasut.com/realms/parasut/protocol/openid-connect/token";
+export declare const PARASUT_ID_AUTHORIZE_URL = "https://id.parasut.com/realms/parasut/protocol/openid-connect/auth";
+export interface PkcePair {
+    codeVerifier: string;
+    codeChallenge: string;
+    codeChallengeMethod: 'S256';
+}
+/**
+ * Generates a PKCE code verifier and its S256 challenge (RFC 7636).
+ */
+export declare function generatePkcePair(): PkcePair;
 export declare class MemoryTokenStorage implements TokenStorage {
     private token;
     get(): Promise<OAuthToken | null>;
@@ -47,6 +79,7 @@ export declare class OAuthManager {
     private readonly storage;
     private readonly customFetch?;
     private readonly fetchOptions?;
+    private readonly dpopKey?;
     private refreshPromise;
     private initialTokenPromise?;
     /**
@@ -84,6 +117,11 @@ export declare class OAuthManager {
      */
     private performPasswordGrant;
     /**
+     * Refreshes under the storage lock. If another process rotated the token
+     * while we were waiting, its result is used instead of the stale token.
+     */
+    private refreshExclusively;
+    /**
      * Performs the refresh token flow.
      */
     private performRefresh;
@@ -94,9 +132,14 @@ export declare class OAuthManager {
 }
 export interface AuthCodeConfig {
     clientId: string;
-    clientSecret: string;
+    /** Omit for public clients (PKCE only). */
+    clientSecret?: string | undefined;
+    /** Space-separated OAuth scopes to request (optional). */
+    scope?: string | undefined;
     redirectUri: string;
     tokenUrl?: string | undefined;
+    /** Key for DPoP proofs on token requests (public clients of the new identity server). */
+    dpopKey?: DpopKey | undefined;
     authorizeUrl?: string | undefined;
     storage?: TokenStorage | undefined;
     accessToken?: string | undefined;
@@ -117,11 +160,11 @@ export declare class AuthCodeManager {
     /**
      * Generates the authorization URL for the user to visit.
      */
-    getAuthorizationUrl(state?: string): string;
+    getAuthorizationUrl(state?: string, codeChallenge?: string): string;
     /**
      * Exchanges an authorization code for tokens.
      */
-    exchangeCode(code: string): Promise<OAuthToken>;
+    exchangeCode(code: string, codeVerifier?: string): Promise<OAuthToken>;
     /**
      * Returns a valid access token, refreshing if necessary.
      */

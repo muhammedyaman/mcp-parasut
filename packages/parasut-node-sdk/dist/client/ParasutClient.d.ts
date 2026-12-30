@@ -5,6 +5,7 @@
  * Provides a resource tree for accessing all API endpoints.
  */
 import { OAuthManager, type OAuthCredentials, type TokenStorage } from './OAuth.js';
+import type { DpopKey } from './DPoP.js';
 import { RateLimiter, type RateLimitConfig } from './RateLimiter.js';
 import { RetryHandler, type RetryConfig } from './RetryHandler.js';
 import { TrackableJobsResource } from '../resources/trackableJobs.js';
@@ -46,10 +47,22 @@ export interface ParasutClientConfig {
     accessToken?: string | undefined;
     /**
      * Refresh token for OAuth2 token refresh.
-     * When provided along with credentials (clientId & clientSecret),
-     * OAuthManager will automatically refresh expired tokens.
+     * When provided along with credentials (clientId, plus clientSecret for
+     * confidential clients), OAuthManager will automatically refresh expired tokens.
      */
     refreshToken?: string | undefined;
+    /**
+     * OAuth token endpoint.
+     * @default 'https://api.parasut.com/oauth/token'
+     * Clients registered on the new Paraşüt developer portal use
+     * PARASUT_ID_TOKEN_URL (https://id.parasut.com/realms/parasut/protocol/openid-connect/token).
+     */
+    tokenUrl?: string | undefined;
+    /**
+     * Key for DPoP proofs on token requests. Required for public clients of the
+     * new identity server (see FileDpopKey / WindowsTpmDpopKey).
+     */
+    dpopKey?: DpopKey | undefined;
     /**
      * Base URL for the API.
      * @default 'https://api.parasut.com/v4'

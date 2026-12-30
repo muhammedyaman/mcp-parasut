@@ -44,7 +44,9 @@ export { ParasutClient } from './client/ParasutClient.js';
 // ============================================================================
 // Authentication
 // ============================================================================
-export { OAuthManager, AuthCodeManager, MemoryTokenStorage, } from './client/OAuth.js';
+export { OAuthManager, AuthCodeManager, MemoryTokenStorage, generatePkcePair, PARASUT_ID_TOKEN_URL, PARASUT_ID_AUTHORIZE_URL, } from './client/OAuth.js';
+export { FileTokenStorage } from './client/FileTokenStorage.js';
+export { createDpopProof, dpopKeyThumbprint, FileDpopKey, WindowsTpmDpopKey, } from './client/DPoP.js';
 // ============================================================================
 // Transport
 // ============================================================================

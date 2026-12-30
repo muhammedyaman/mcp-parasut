@@ -3,9 +3,44 @@
  *
  * Handles OAuth2 authentication with password grant and token refresh.
  * Supports pluggable token storage for persistence.
+ *
+ * Both confidential clients (with a client secret) and public clients
+ * (no client secret, PKCE-based; e.g. desktop apps registered on the new
+ * Paraşüt developer portal) are supported. When no client secret is
+ * configured, `client_secret` is simply omitted from token requests.
  */
+import { createHash, randomBytes } from 'node:crypto';
 import { ParasutAuthError, ParasutConfigError, ParasutNetworkError } from './errors.js';
 import { getOrInitProxyDispatcher } from './HttpTransport.js';
+import { createDpopProof } from './DPoP.js';
+// ============================================================================
+// Helpers
+// ============================================================================
+/**
+ * Well-known token/authorize endpoints of the new Paraşüt identity server
+ * (Keycloak-based). Used by clients registered on the new developer portal.
+ */
+export const PARASUT_ID_TOKEN_URL = 'https://id.parasut.com/realms/parasut/protocol/openid-connect/token';
+export const PARASUT_ID_AUTHORIZE_URL = 'https://id.parasut.com/realms/parasut/protocol/openid-connect/auth';
+/**
+ * Adds `client_secret` to a token request body only when a secret exists.
+ * Public clients must not send an empty secret.
+ */
+function withClientSecret(body, clientSecret) {
+    if (clientSecret) {
+        body.set('client_secret', clientSecret);
+    }
+    return body;
+}
+/**
+ * Generates a PKCE code verifier and its S256 challenge (RFC 7636).
+ */
+export function generatePkcePair() {
+    // 32 random bytes -> 43 base64url chars (the minimum allowed length)
+    const codeVerifier = randomBytes(32).toString('base64url');
+    const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
+    return { codeVerifier, codeChallenge, codeChallengeMethod: 'S256' };
+}
 // ============================================================================
 // In-Memory Token Storage
 // ============================================================================
@@ -21,6 +56,43 @@ export class MemoryTokenStorage {
         this.token = null;
     }
 }
+/**
+ * Seeds the storage with configured tokens, unless it already holds a token.
+ *
+ * Refresh tokens rotate: every refresh returns a new one and may invalidate
+ * the previous. A persistent storage therefore always has a fresher token than
+ * the one in the environment, and must not be overwritten on startup.
+ */
+async function preloadToken(storage, token) {
+    const existing = await storage.get();
+    if (existing && (existing.accessToken || existing.refreshToken)) {
+        return;
+    }
+    await storage.set(token);
+}
+/**
+ * Sends a token request. With a DPoP key, a fresh proof goes in the `DPoP`
+ * header; if the server answers `use_dpop_nonce`, the request is repeated once
+ * with the nonce it sent (RFC 9449, section 8).
+ */
+async function sendTokenRequest(fetchFn, url, init, headers, dpopKey) {
+    if (!dpopKey)
+        return fetchFn(url, init);
+    let nonce;
+    for (let attempt = 0;; attempt++) {
+        headers['DPoP'] = await createDpopProof(dpopKey, 'POST', url, nonce);
+        const response = await fetchFn(url, { ...init, headers });
+        const serverNonce = response.headers?.get?.('DPoP-Nonce') ?? undefined;
+        if (attempt === 0 && response.status === 400 && serverNonce) {
+            const text = await response.clone().text();
+            if (text.includes('use_dpop_nonce')) {
+                nonce = serverNonce;
+                continue;
+            }
+        }
+        return response;
+    }
+}
 // ============================================================================
 // OAuth Manager
 // ============================================================================
@@ -30,6 +102,7 @@ export class OAuthManager {
     storage;
     customFetch;
     fetchOptions;
+    dpopKey;
     refreshPromise = null;
     initialTokenPromise;
     /**
@@ -42,15 +115,22 @@ export class OAuthManager {
         this.storage = options?.storage ?? new MemoryTokenStorage();
         this.customFetch = options?.fetch;
         this.fetchOptions = options?.fetchOptions;
+        this.dpopKey = options?.dpopKey;
         // Validate credentials
-        if (!credentials.clientId || !credentials.clientSecret) {
-            throw new ParasutConfigError('clientId and clientSecret are required');
+        if (!credentials.clientId) {
+            throw new ParasutConfigError('clientId is required');
         }
         const hasInitialToken = Boolean(options?.refreshToken ||
             credentials.refreshToken ||
             options?.accessToken);
-        if (!hasInitialToken && (!credentials.username || !credentials.password)) {
+        // A persistent storage may already hold a token from a previous session
+        const hasExternalStorage = options?.storage !== undefined;
+        if (!hasInitialToken && !hasExternalStorage && (!credentials.username || !credentials.password)) {
             throw new ParasutConfigError('username and password are required');
+        }
+        // The password grant always needs a client secret
+        if (!hasInitialToken && !hasExternalStorage && !credentials.clientSecret) {
+            throw new ParasutConfigError('clientSecret is required for the password grant');
         }
         // Preload initial tokens into storage if provided
         const initialAccessToken = options?.accessToken;
@@ -64,7 +144,7 @@ export class OAuthManager {
                     : 0,
                 tokenType: 'bearer',
             };
-            this.initialTokenPromise = this.storage.set(initialToken);
+            this.initialTokenPromise = preloadToken(this.storage, initialToken);
         }
     }
     /**
@@ -164,7 +244,7 @@ export class OAuthManager {
         if (this.refreshPromise) {
             return this.refreshPromise;
         }
-        this.refreshPromise = this.performRefresh(tokenToUse);
+        this.refreshPromise = this.refreshExclusively(tokenToUse);
         try {
             const token = await this.refreshPromise;
             return token;
@@ -195,12 +275,25 @@ export class OAuthManager {
         const body = new URLSearchParams({
             grant_type: 'password',
             client_id: this.credentials.clientId,
-            client_secret: this.credentials.clientSecret,
             username: this.credentials.username ?? '',
             password: this.credentials.password ?? '',
             redirect_uri: 'urn:ietf:wg:oauth:2.0:oob',
         });
-        return this.requestToken(body);
+        return this.requestToken(withClientSecret(body, this.credentials.clientSecret));
+    }
+    /**
+     * Refreshes under the storage lock. If another process rotated the token
+     * while we were waiting, its result is used instead of the stale token.
+     */
+    async refreshExclusively(refreshToken) {
+        const run = async () => {
+            const latest = await this.storage.get();
+            if (latest?.refreshToken && latest.refreshToken !== refreshToken) {
+                return this.isTokenValid(latest) ? latest : this.performRefresh(latest.refreshToken);
+            }
+            return this.performRefresh(refreshToken);
+        };
+        return this.storage.withLock ? this.storage.withLock(run) : run();
     }
     /**
      * Performs the refresh token flow.
@@ -209,10 +302,9 @@ export class OAuthManager {
         const body = new URLSearchParams({
             grant_type: 'refresh_token',
             client_id: this.credentials.clientId,
-            client_secret: this.credentials.clientSecret,
             refresh_token: refreshToken,
         });
-        return this.requestToken(body);
+        return this.requestToken(withClientSecret(body, this.credentials.clientSecret));
     }
     /**
      * Makes the token request to the OAuth server.
@@ -236,7 +328,7 @@ export class OAuthManager {
             if (proxyDispatcher) {
                 fetchOptions['dispatcher'] = proxyDispatcher;
             }
-            const response = await fetchFn(this.tokenUrl, fetchOptions);
+            const response = await sendTokenRequest(fetchFn, this.tokenUrl, fetchOptions, headers, this.dpopKey);
             if (!response.ok) {
                 const errorBody = await response.text();
                 let errorDetail;
@@ -252,7 +344,8 @@ export class OAuthManager {
             const data = (await response.json());
             const token = {
                 accessToken: data.access_token,
-                refreshToken: data.refresh_token,
+                // Some servers omit refresh_token on refresh; keep the one we used
+                refreshToken: data.refresh_token ?? body.get('refresh_token') ?? '',
                 expiresAt: Date.now() + data.expires_in * 1000,
                 tokenType: data.token_type,
             };
@@ -295,13 +388,13 @@ export class AuthCodeManager {
                     : 0,
                 tokenType: 'bearer',
             };
-            this.initialTokenPromise = this.storage.set(initialToken);
+            this.initialTokenPromise = preloadToken(this.storage, initialToken);
         }
     }
     /**
      * Generates the authorization URL for the user to visit.
      */
-    getAuthorizationUrl(state) {
+    getAuthorizationUrl(state, codeChallenge) {
         const params = new URLSearchParams({
             client_id: this.config.clientId,
             redirect_uri: this.config.redirectUri,
@@ -310,20 +403,29 @@ export class AuthCodeManager {
         if (state) {
             params.set('state', state);
         }
+        if (codeChallenge) {
+            params.set('code_challenge', codeChallenge);
+            params.set('code_challenge_method', 'S256');
+        }
+        if (this.config.scope) {
+            params.set('scope', this.config.scope);
+        }
         return `${this.authorizeUrl}?${params.toString()}`;
     }
     /**
      * Exchanges an authorization code for tokens.
      */
-    async exchangeCode(code) {
+    async exchangeCode(code, codeVerifier) {
         const body = new URLSearchParams({
             grant_type: 'authorization_code',
             client_id: this.config.clientId,
-            client_secret: this.config.clientSecret,
             code,
             redirect_uri: this.config.redirectUri,
         });
-        return this.requestToken(body);
+        if (codeVerifier) {
+            body.set('code_verifier', codeVerifier);
+        }
+        return this.requestToken(withClientSecret(body, this.config.clientSecret));
     }
     /**
      * Returns a valid access token, refreshing if necessary.
@@ -357,10 +459,9 @@ export class AuthCodeManager {
         const body = new URLSearchParams({
             grant_type: 'refresh_token',
             client_id: this.config.clientId,
-            client_secret: this.config.clientSecret,
             refresh_token: refreshToken,
         });
-        this.refreshPromise = this.requestToken(body);
+        this.refreshPromise = this.requestToken(withClientSecret(body, this.config.clientSecret));
         try {
             return await this.refreshPromise;
         }
@@ -396,7 +497,7 @@ export class AuthCodeManager {
             if (proxyDispatcher) {
                 fetchOptions['dispatcher'] = proxyDispatcher;
             }
-            const response = await fetchFn(this.tokenUrl, fetchOptions);
+            const response = await sendTokenRequest(fetchFn, this.tokenUrl, fetchOptions, headers, this.config.dpopKey);
             if (!response.ok) {
                 const errorBody = await response.text();
                 let errorDetail;
@@ -412,7 +513,7 @@ export class AuthCodeManager {
             const data = (await response.json());
             const token = {
                 accessToken: data.access_token,
-                refreshToken: data.refresh_token,
+                refreshToken: data.refresh_token ?? body.get('refresh_token') ?? '',
                 expiresAt: Date.now() + data.expires_in * 1000,
                 tokenType: data.token_type,
             };

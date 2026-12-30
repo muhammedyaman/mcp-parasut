@@ -7,6 +7,7 @@
 
 import { HttpTransport, type TransportConfig } from './HttpTransport.js';
 import { OAuthManager, type OAuthCredentials, type OAuthOptions, type TokenStorage } from './OAuth.js';
+import type { DpopKey } from './DPoP.js';
 import { RateLimiter, type RateLimitConfig, DEFAULT_RATE_LIMIT_CONFIG } from './RateLimiter.js';
 import { RetryHandler, type RetryConfig, DEFAULT_RETRY_CONFIG } from './RetryHandler.js';
 import { ParasutConfigError, ParasutAuthError } from './errors.js';
@@ -59,10 +60,24 @@ export interface ParasutClientConfig {
 
   /**
    * Refresh token for OAuth2 token refresh.
-   * When provided along with credentials (clientId & clientSecret),
-   * OAuthManager will automatically refresh expired tokens.
+   * When provided along with credentials (clientId, plus clientSecret for
+   * confidential clients), OAuthManager will automatically refresh expired tokens.
    */
   refreshToken?: string | undefined;
+
+  /**
+   * OAuth token endpoint.
+   * @default 'https://api.parasut.com/oauth/token'
+   * Clients registered on the new Paraşüt developer portal use
+   * PARASUT_ID_TOKEN_URL (https://id.parasut.com/realms/parasut/protocol/openid-connect/token).
+   */
+  tokenUrl?: string | undefined;
+
+  /**
+   * Key for DPoP proofs on token requests. Required for public clients of the
+   * new identity server (see FileDpopKey / WindowsTpmDpopKey).
+   */
+  dpopKey?: DpopKey | undefined;
 
   /**
    * Base URL for the API.
@@ -152,6 +167,8 @@ export class ParasutClient {
     const clientSecret = config.credentials?.clientSecret;
 
     const oauthOptions: OAuthOptions = {
+      ...(config.tokenUrl !== undefined && { tokenUrl: config.tokenUrl }),
+      ...(config.dpopKey !== undefined && { dpopKey: config.dpopKey }),
       ...(config.accessToken !== undefined && { accessToken: config.accessToken }),
       ...(refreshToken !== undefined && { refreshToken }),
       ...(config.tokenStorage !== undefined && { storage: config.tokenStorage }),
@@ -160,12 +177,20 @@ export class ParasutClient {
     };
 
     // Set up authentication
-    if (clientId && clientSecret && (config.credentials?.username || refreshToken)) {
+    // Public clients have no secret: a clientId plus a refresh token (or a
+    // persistent token storage) is enough to keep tokens fresh.
+    const canUseOAuth =
+      Boolean(clientId) &&
+      (Boolean(clientSecret && config.credentials?.username) ||
+        Boolean(refreshToken) ||
+        config.tokenStorage !== undefined);
+
+    if (clientId && canUseOAuth) {
       this.oauth = new OAuthManager(
         {
           ...config.credentials,
           clientId,
-          clientSecret,
+          ...(clientSecret !== undefined && { clientSecret }),
           ...(refreshToken !== undefined && { refreshToken }),
         },
         oauthOptions
