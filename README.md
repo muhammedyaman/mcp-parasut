@@ -21,6 +21,22 @@ npx @yigitkonur/parasut-mcp-server
 
 ---
 
+
+> ### ℹ️ Bu fork hakkında
+> Bu depo [yigitkonur/mcp-parasut](https://github.com/yigitkonur/mcp-parasut) projesinin fork'udur. Orijinal depoya PR olarak gönderilen şu değişiklikleri birleşik halde içerir:
+> - Yeni geliştirici portalındaki public client'lar için giriş (PKCE + DPoP) ve süreçler arası güvenli token yenileme
+> - Cari tahsilat/ödeme düzeltmesi ve banka mutabakatı için muhasebe araçları (önizleme, işlem günlüğü, toplu işlem)
+> - Arama araçlarında çalışan tarih aralığı filtresi
+>
+> npm'deki `@yigitkonur/parasut-mcp-server` paketi bu değişiklikleri içermez, kaynaktan kurun:
+> ```bash
+> git clone https://github.com/muhammedyaman/mcp-parasut.git
+> cd mcp-parasut
+> pnpm install && pnpm build
+> PARASUT_CLIENT_ID="API-Client-..." node packages/parasut-mcp-server/dist/index.js login
+> ```
+> MCP yapılandırmasında `command` olarak `node`, `args` olarak `packages/parasut-mcp-server/dist/index.js` dosyasının tam yolunu verin. Aşağıdaki `npx @yigitkonur/...` komutları orijinal pakete aittir.
+
 ## 📦 Paket Mimarisi
 
 Bu repo `pnpm workspace` tabanlı bir monorepo olup iki ana paketten oluşur:
